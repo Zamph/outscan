@@ -7,6 +7,8 @@
   - ช่อง "ลำดับที่" พิมพ์เลขแล้วกด Enter เพื่อข้ามไป
   - ช่อง "ค้นหา" พิมพ์บางส่วนของเลข/ชื่อ แล้วกด Enter (กด Enter ซ้ำ = ผลถัดไป)
   - ปุ่ม "กรอง B" = ติ๊กเลือกค่าในคอลัมน์ B (เช่น P1, G1) เหมือน filter ใน Excel
+  - ย่อ/ขยายหน้าต่างได้ บาร์โค้ดจะปรับขนาดให้พอดีเอง (ถ้าหน้าต่างเล็กมากจะมีแถบ scroll
+    ด้านขวา ใช้ล้อเมาส์เลื่อน) กด F11 = เต็มจอ, Esc = ออกจากเต็มจอ
 
 ติดตั้ง:  pip install python-barcode pillow openpyxl "setuptools<81"
 รัน:      python waybill_barcode.py            (จะมีหน้าต่างให้เลือกไฟล์)
@@ -17,12 +19,19 @@ import io
 from collections import Counter
 import sys
 import tkinter as tk
+from functools import lru_cache
 from tkinter import filedialog, messagebox
 
 import barcode
 from barcode.writer import ImageWriter
 from openpyxl import load_workbook
 from PIL import Image, ImageTk
+
+try:  # Windows: ให้คมชัดบนจอ DPI สูง / หลายจอ
+    import ctypes
+    ctypes.windll.shcore.SetProcessDpiAwareness(1)
+except Exception:
+    pass
 
 # แปลงตัวอักษรไทยบนแถวตัวเลข (คีย์บอร์ดเกษมณี) และเลขไทย ให้เป็นเลขอารบิก
 THAI_TO_DIGIT = str.maketrans("ๅ/-ภถุึคตจ๑๒๓๔๕๖๗๘๙๐", "12345678901234567890")
@@ -85,7 +94,9 @@ def load_all(path):
     return result
 
 
-def make_image(text, width=720):
+@lru_cache(maxsize=64)
+def make_base(text):
+    """สร้างภาพบาร์โค้ดต้นฉบับ (เก็บแคชไว้ ปรับขนาดซ้ำได้เร็ว)"""
     code = barcode.get("code128", text, writer=ImageWriter())
     buf = io.BytesIO()
     code.write(buf, options={
@@ -93,9 +104,15 @@ def make_image(text, width=720):
         "text_distance": 4, "quiet_zone": 6, "dpi": 200,
     })
     buf.seek(0)
-    img = Image.open(buf).convert("RGB")
-    ratio = width / img.width
-    return img.resize((width, int(img.height * ratio)), Image.LANCZOS)
+    return Image.open(buf).convert("RGB")
+
+
+def fit_image(img, max_w, max_h, min_w=360):
+    """ย่อ/ขยายให้พอดีกรอบ โดยไม่เล็กกว่า min_w (เพื่อให้ยังสแกนได้)"""
+    scale = min(max_w / img.width, max_h / img.height)
+    w = max(min_w, int(img.width * scale))
+    h = int(img.height * w / img.width)
+    return img.resize((w, h), Image.LANCZOS)
 
 
 class App:
@@ -110,14 +127,34 @@ class App:
 
         root.title("Barcode Viewer")
         root.configure(bg="black")
-        root.geometry("820x740")
+        sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.geometry(f"{min(820, sw - 80)}x{min(740, sh - 120)}+40+20")
+        root.minsize(420, 300)
+        self.cur_code, self.rjob, self.full = None, None, False
         root.lift()
         root.attributes("-topmost", True)  # ดึงหน้าต่างขึ้นมาอยู่หน้าสุดชั่วครู่
         root.after(300, lambda: root.attributes("-topmost", False))
         root.focus_force()
 
+        # ---- โครงหน้าจอ: canvas + scrollbar (โผล่เมื่อหน้าต่างเตี้ยกว่า MIN_H) ----
+        self.MIN_H = 600
+        self.vsb = tk.Scrollbar(root, orient="vertical")
+        self.canvas = tk.Canvas(root, bg="black", highlightthickness=0)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.configure(yscrollcommand=self.vsb.set)
+        self.vsb.config(command=self.canvas.yview)
+        body = self.body = tk.Frame(self.canvas, bg="black")
+        body.pack_propagate(False)
+        self.win = self.canvas.create_window((0, 0), window=body, anchor="nw")
+        self.canvas.bind("<Configure>", self.on_canvas_resize)
+        root.bind("<MouseWheel>", self.on_wheel)
+        root.bind("<Button-4>", lambda e: self.canvas.yview_scroll(-2, "units"))
+        root.bind("<Button-5>", lambda e: self.canvas.yview_scroll(2, "units"))
+        root.bind("<F11>", self.toggle_full)
+        root.bind("<Escape>", lambda e: self.toggle_full(False))
+
         # ---- แถวบน: เลือกโหมด + ค้นหา ----
-        top = tk.Frame(root, bg="black")
+        top = tk.Frame(body, bg="black")
         top.pack(pady=(14, 0))
         self.mode_btns = {}
         for k, label in MODES.items():
@@ -139,23 +176,25 @@ class App:
                               takefocus=0, relief="flat", font=("Tahoma", 11, "bold"),
                               bg="#222", fg="white", padx=10, pady=3)
         self.fbtn.pack(side="left", padx=(12, 0))
-        self.status = tk.Label(root, bg="black", fg="#9a9a9a", font=("Tahoma", 10))
+        self.status = tk.Label(body, bg="black", fg="#9a9a9a", font=("Tahoma", 10))
         self.status.pack(pady=(4, 0))
 
         # ---- ชื่อด้านบน ----
-        self.title = tk.Label(root, bg="black", fg="white", font=("Tahoma", 20, "bold"))
+        self.title = tk.Label(body, bg="black", fg="white", font=("Tahoma", 20, "bold"))
         self.title.pack(pady=(8, 0))
-        self.sub = tk.Label(root, bg="black", fg="#9a9a9a", font=("Tahoma", 12))
+        self.sub = tk.Label(body, bg="black", fg="#9a9a9a", font=("Tahoma", 12))
         self.sub.pack(pady=(2, 10))
 
         # ---- กรอบบาร์โค้ด ----
-        panel = tk.Frame(root, bg="white")
-        panel.pack(padx=24, pady=(0, 16), fill="x")
+        panel = self.panel = tk.Frame(body, bg="white")
+        panel.pack(padx=24, pady=(0, 16), fill="both", expand=True)
+        panel.pack_propagate(False)
         self.img_label = tk.Label(panel, bg="white")
-        self.img_label.pack(padx=16, pady=24)
+        self.img_label.place(relx=0.5, rely=0.5, anchor="center")
+        panel.bind("<Configure>", lambda e: self.schedule_render())
 
         # ---- ลำดับที่ (พิมพ์ได้) ----
-        seq = tk.Frame(root, bg="white")
+        seq = tk.Frame(body, bg="white")
         seq.pack()
         self.var = tk.StringVar()
         self.entry = tk.Entry(seq, textvariable=self.var, width=6, justify="center",
@@ -168,7 +207,7 @@ class App:
         self.total.pack(side="left", padx=(12, 20))
 
         # ---- ปุ่มเริ่ม/หยุด และความเร็ว ----
-        ctl = tk.Frame(root, bg="black")
+        ctl = tk.Frame(body, bg="black")
         ctl.pack(pady=(14, 0))
         self.btn = tk.Button(ctl, text="▶ เริ่ม", command=self.toggle, takefocus=0,
                              font=("Tahoma", 13, "bold"), bg="#3b82f6", fg="white",
@@ -184,7 +223,7 @@ class App:
         tk.Label(ctl, text="วินาที", bg="black", fg="#ddd",
                  font=("Tahoma", 11)).pack(side="left", padx=(6, 0))
 
-        tk.Label(root, text="ลูกศรลง ↓ = ถัดไป   ลูกศรขึ้น ↑ = ย้อนกลับ   Space = เริ่ม/หยุด\n"
+        tk.Label(body, text="ลูกศรลง ↓ = ถัดไป   ลูกศรขึ้น ↑ = ย้อนกลับ   Space = เริ่ม/หยุด\n"
                             "พิมพ์เลขที่ช่องลำดับที่ แล้วกด Enter เพื่อข้ามไป",
                  bg="black", fg="#9a9a9a", font=("Tahoma", 10)).pack(pady=12)
 
@@ -201,6 +240,48 @@ class App:
         root.bind("<Button-1>", self.click_away)
         self.refresh_mode_buttons()
         self.apply_filter()
+
+    # ---------- ขนาดหน้าจอ / scroll ----------
+    def on_canvas_resize(self, e):
+        h = max(e.height, self.MIN_H)
+        self.canvas.itemconfigure(self.win, width=e.width, height=h)
+        self.canvas.configure(scrollregion=(0, 0, e.width, h))
+        if e.height < self.MIN_H:  # หน้าต่างเตี้ย: โชว์แถบ scroll ด้านขวา
+            self.vsb.pack(side="right", fill="y", before=self.canvas)
+        else:
+            self.vsb.pack_forget()
+            self.canvas.yview_moveto(0)
+
+    def on_wheel(self, e):
+        if self.canvas.winfo_height() < self.MIN_H:
+            self.canvas.yview_scroll(-1 if e.delta > 0 else 1, "units")
+
+    def toggle_full(self, state=None):
+        """F11 (ส่ง event เข้ามา) = สลับเต็มจอ, Esc (ส่ง False) = ออกจากเต็มจอ"""
+        want = state if isinstance(state, bool) else (not self.full)
+        if want == self.full:
+            return
+        self.full = want
+        self.root.attributes("-fullscreen", want)
+
+    def schedule_render(self):
+        if self.rjob:
+            self.root.after_cancel(self.rjob)
+        self.rjob = self.root.after(60, self.render)
+
+    def render(self):
+        self.rjob = None
+        if not self.cur_code:
+            return
+        w, h = self.panel.winfo_width() - 32, self.panel.winfo_height() - 32
+        if w < 50 or h < 50:
+            return
+        try:
+            self.photo = ImageTk.PhotoImage(fit_image(make_base(self.cur_code), w, h))
+            self.img_label.config(image=self.photo, text="")
+        except Exception as e:
+            self.img_label.config(image="", text=f"สร้างบาร์โค้ดไม่ได้: {self.cur_code}\n{e}",
+                                  fg="red")
 
     # ---------- ช่วยเหลือ ----------
     def typing(self):
@@ -402,6 +483,7 @@ class App:
             self.total.config(text="จาก 0")
             self.title.config(text="")
             self.sub.config(text="ไม่มีข้อมูลตามตัวกรองที่เลือก")
+            self.cur_code = None
             self.img_label.config(image="", text="")
             return
         code, name, _b = self.items[self.i]
@@ -409,12 +491,8 @@ class App:
         self.total.config(text=f"จาก {len(self.items)}")
         self.title.config(text=code)
         self.sub.config(text=name)
-        try:
-            self.photo = ImageTk.PhotoImage(make_image(code))
-            self.img_label.config(image=self.photo, text="")
-        except Exception as e:
-            self.img_label.config(image="", text=f"สร้างบาร์โค้ดไม่ได้: {code}\n{e}",
-                                  fg="red")
+        self.cur_code = code
+        self.render()
 
 
 def main():
