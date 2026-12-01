@@ -6,6 +6,7 @@
   - ปุ่ม "เริ่ม" (หรือกด Space) = เลื่อนอัตโนมัติจนถึงอันสุดท้าย กดอีกครั้งเพื่อหยุด
   - ช่อง "ลำดับที่" พิมพ์เลขแล้วกด Enter เพื่อข้ามไป
   - ช่อง "ค้นหา" พิมพ์บางส่วนของเลข/ชื่อ แล้วกด Enter (กด Enter ซ้ำ = ผลถัดไป)
+  - ปุ่ม "กรอง B" = ติ๊กเลือกค่าในคอลัมน์ B (เช่น P1, G1) เหมือน filter ใน Excel
 
 ติดตั้ง:  pip install python-barcode pillow openpyxl "setuptools<81"
 รัน:      python waybill_barcode.py            (จะมีหน้าต่างให้เลือกไฟล์)
@@ -13,6 +14,7 @@
 """
 import csv
 import io
+from collections import Counter
 import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox
@@ -45,8 +47,9 @@ def read_sheets(path):
 
 
 def extract(rows, kind):
-    """คืน [(รหัสที่ใช้ทำบาร์โค้ด, drop_name), ...] จากคอลัมน์ waybill_no หรือ Drop
-    โหมด Drop: ตัดรหัสที่ซ้ำออก (เก็บอันแรก) และใช้คอลัมน์ F เป็นชื่อ"""
+    """คืน [(รหัสที่ใช้ทำบาร์โค้ด, drop_name, ค่าคอลัมน์ B), ...]
+    (ยังไม่ตัดรหัสซ้ำ การตัดซ้ำของโหมด Drop ทำหลังกรองใน App.apply_filter)
+    โหมด Drop ใช้คอลัมน์ F เป็นชื่อ"""
     if not rows:
         return []
     default_col = 0 if kind == "waybill" else 4  # A หรือ E
@@ -63,17 +66,14 @@ def extract(rows, kind):
         name_col = 5  # หาหัว drop_name ไม่เจอ ใช้คอลัมน์ F
     if not has_header and rows[0] and "waybill" in norm(rows[0][0]).lower():
         has_header = True  # มีหัวตารางแต่หาคอลัมน์ตามชื่อไม่เจอ
-    items, seen = [], set()
+    items = []
     for r in (rows[1:] if has_header else rows):
         code = norm(r[col]) if col < len(r) else ""
         if not code:
             continue
-        if kind == "drop":  # ตัดรหัส Drop ที่ซ้ำ
-            if code in seen:
-                continue
-            seen.add(code)
         name = norm(r[name_col]) if name_col is not None and name_col < len(r) else ""
-        items.append((code, name))
+        b = norm(r[1]) if len(r) > 1 else ""  # คอลัมน์ B
+        items.append((code, name, b))
     return items
 
 
@@ -102,7 +102,9 @@ class App:
     def __init__(self, root, data):
         self.root, self.data = root, data
         self.mode = "waybill" if data["waybill"] else "drop"
-        self.items, self.i = data[self.mode], 0
+        self.items, self.i = [], 0
+        self.excluded = set()  # ค่าคอลัมน์ B ที่ติ๊กออก (ไม่แสดง)
+        self.pop, self.fvars = None, {}
         self.playing, self.job = False, None
         self.matches, self.mpos, self.last_q = [], -1, None
 
@@ -133,6 +135,10 @@ class App:
         tk.Button(top, text="🔍", command=self.do_search, takefocus=0, relief="flat",
                   bg="#222", fg="white", font=("Tahoma", 11),
                   padx=8).pack(side="left", padx=(6, 0))
+        self.fbtn = tk.Button(top, text="กรอง B ▾", command=self.open_filter,
+                              takefocus=0, relief="flat", font=("Tahoma", 11, "bold"),
+                              bg="#222", fg="white", padx=10, pady=3)
+        self.fbtn.pack(side="left", padx=(12, 0))
         self.status = tk.Label(root, bg="black", fg="#9a9a9a", font=("Tahoma", 10))
         self.status.pack(pady=(4, 0))
 
@@ -189,12 +195,12 @@ class App:
         root.bind("<space>", lambda e: self.toggle())
         self.entry.bind("<Return>", self.jump)
         self.entry.bind("<FocusIn>", lambda e: self.entry.selection_range(0, "end"))
-        self.entry.bind("<FocusOut>", lambda e: self.var.set(str(self.i + 1)))
+        self.entry.bind("<FocusOut>", lambda e: self.var.set(str(self.i + 1 if self.items else 0)))
         self.search.bind("<Return>", self.do_search)
         self.search.bind("<Escape>", lambda e: self.root.focus_set())
         root.bind("<Button-1>", self.click_away)
         self.refresh_mode_buttons()
-        self.show()
+        self.apply_filter()
 
     # ---------- ช่วยเหลือ ----------
     def typing(self):
@@ -226,11 +232,94 @@ class App:
             messagebox.showinfo("ไม่พบข้อมูล", f"ไม่พบข้อมูลของ {MODES[kind]} ในไฟล์")
             return
         self.stop()
-        self.mode, self.items, self.i = kind, self.data[kind], 0
-        self.matches, self.mpos, self.last_q = [], -1, None
-        self.status.config(text="")
+        self.close_filter()
+        self.mode = kind
         self.refresh_mode_buttons()
+        self.apply_filter()
+
+    # ---------- ตัวกรองคอลัมน์ B ----------
+    def apply_filter(self):
+        """สร้างรายการที่แสดงจากข้อมูลดิบ: กรองคอลัมน์ B ก่อน แล้วค่อยตัดรหัส Drop ซ้ำ"""
+        self.stop()
+        items, seen = [], set()
+        for code, name, b in self.data[self.mode]:
+            if b in self.excluded:
+                continue
+            if self.mode == "drop":
+                if code in seen:
+                    continue
+                seen.add(code)
+            items.append((code, name, b))
+        self.items, self.i = items, 0
+        self.matches, self.mpos, self.last_q = [], -1, None
+        vals = {b for _, _, b in self.data[self.mode]}
+        hidden = len(vals & self.excluded)
+        if hidden:
+            self.fbtn.config(text=f"กรอง B: {len(vals) - hidden}/{len(vals)} ▾",
+                             bg="#f59e0b", fg="black")
+            self.status.config(text=f"กรองอยู่ เหลือ {len(items)} รายการ", fg="#fbbf24")
+        else:
+            self.fbtn.config(text="กรอง B ▾", bg="#222", fg="white")
+            self.status.config(text="")
         self.show()
+
+    def open_filter(self):
+        if self.pop and self.pop.winfo_exists():
+            self.pop.lift()
+            return
+        counts = Counter(b for _, _, b in self.data[self.mode])
+        pop = self.pop = tk.Toplevel(self.root)
+        pop.title("กรองคอลัมน์ B (first_dispatch_code)")
+        pop.configure(bg="white")
+        pop.geometry("300x460")
+        pop.transient(self.root)
+
+        bar = tk.Frame(pop, bg="white")
+        bar.pack(fill="x", padx=10, pady=8)
+        tk.Button(bar, text="เลือกทั้งหมด", command=lambda: self.set_all(True),
+                  relief="groove", font=("Tahoma", 10)).pack(side="left")
+        tk.Button(bar, text="ล้างทั้งหมด", command=lambda: self.set_all(False),
+                  relief="groove", font=("Tahoma", 10)).pack(side="left", padx=6)
+
+        wrap = tk.Frame(pop, bg="white")
+        wrap.pack(fill="both", expand=True, padx=10)
+        canvas = tk.Canvas(wrap, bg="white", highlightthickness=0)
+        sb = tk.Scrollbar(wrap, orient="vertical", command=canvas.yview)
+        inner = tk.Frame(canvas, bg="white")
+        inner.bind("<Configure>", lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        canvas.create_window((0, 0), window=inner, anchor="nw")
+        canvas.configure(yscrollcommand=sb.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        sb.pack(side="right", fill="y")
+        pop.bind("<MouseWheel>", lambda e: canvas.yview_scroll(-1 if e.delta > 0 else 1, "units"))
+
+        self.fvars = {}
+        for v in sorted(counts, key=lambda x: (x == "", x)):
+            var = tk.BooleanVar(value=v not in self.excluded)
+            self.fvars[v] = var
+            tk.Checkbutton(inner, text=f"{v or '(ว่าง)'}   ({counts[v]})", variable=var,
+                           command=self.on_filter_change, bg="white", anchor="w",
+                           font=("Tahoma", 11)).pack(fill="x", anchor="w")
+        tk.Label(pop, text="ติ๊กออก = ซ่อน, ติ๊กถูก = แสดง (ตัวเลขคือจำนวนแถว)",
+                 bg="white", fg="#777", font=("Tahoma", 9)).pack(pady=6)
+
+    def close_filter(self):
+        if self.pop and self.pop.winfo_exists():
+            self.pop.destroy()
+        self.pop = None
+
+    def set_all(self, state):
+        for var in self.fvars.values():
+            var.set(state)
+        self.on_filter_change()
+
+    def on_filter_change(self):
+        for v, var in self.fvars.items():
+            if var.get():
+                self.excluded.discard(v)
+            else:
+                self.excluded.add(v)
+        self.apply_filter()
 
     # ---------- ค้นหา ----------
     def do_search(self, _=None):
@@ -239,7 +328,7 @@ class App:
             self.status.config(text="")
             return
         if q != self.last_q:
-            self.matches = [k for k, (c, n) in enumerate(self.items)
+            self.matches = [k for k, (c, n, _b) in enumerate(self.items)
                             if q in c.lower() or q in n.lower()]
             self.mpos, self.last_q = -1, q
         if not self.matches:
@@ -263,6 +352,8 @@ class App:
             return
         if self.playing:
             self.stop()
+            return
+        if not self.items:
             return
         if self.i >= len(self.items) - 1:  # อยู่ท้ายสุดแล้ว เริ่มใหม่จากต้น
             self.go(0)
@@ -306,7 +397,14 @@ class App:
             self.show()
 
     def show(self):
-        code, name = self.items[self.i]
+        if not self.items:  # ไม่มีข้อมูลตามตัวกรอง
+            self.var.set("0")
+            self.total.config(text="จาก 0")
+            self.title.config(text="")
+            self.sub.config(text="ไม่มีข้อมูลตามตัวกรองที่เลือก")
+            self.img_label.config(image="", text="")
+            return
+        code, name, _b = self.items[self.i]
         self.var.set(str(self.i + 1))
         self.total.config(text=f"จาก {len(self.items)}")
         self.title.config(text=code)
