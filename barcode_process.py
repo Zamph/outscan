@@ -6,7 +6,9 @@
   - ปุ่ม "เริ่ม" (หรือกด Space) = เลื่อนอัตโนมัติจนถึงอันสุดท้าย กดอีกครั้งเพื่อหยุด
   - ช่อง "ลำดับที่" พิมพ์เลขแล้วกด Enter เพื่อข้ามไป
   - ช่อง "ค้นหา" พิมพ์บางส่วนของเลข/ชื่อ แล้วกด Enter (กด Enter ซ้ำ = ผลถัดไป)
-  - ปุ่ม "กรอง B" = ติ๊กเลือกค่าในคอลัมน์ B (เช่น P1, G1) เหมือน filter ใน Excel
+  - ปุ่ม "ตัวกรอง" = ติ๊กเลือกค่าในคอลัมน์ B (เช่น P1, G1) เหมือน filter ใน Excel
+    และกรองช่วงเวลาจากคอลัมน์ I (เวลาที่พัสดุถึง) ได้ เช่น 2026-12-01 18:00 ถึง 2026-12-01 23:59
+    หรือใส่แค่เวลา เช่น 18:00 ถึง 23:59 (ทุกวัน)
   - ย่อ/ขยายหน้าต่างได้ บาร์โค้ดจะปรับขนาดให้พอดีเอง (ถ้าหน้าต่างเล็กมากจะมีแถบ scroll
     ด้านขวา ใช้ล้อเมาส์เลื่อน) กด F11 = เต็มจอ, Esc = ออกจากเต็มจอ
 
@@ -16,6 +18,7 @@
 """
 import csv
 import io
+from datetime import datetime, timedelta
 from collections import Counter
 import sys
 import tkinter as tk
@@ -47,6 +50,64 @@ def norm(v):
     return str(v).strip()
 
 
+def parse_dt(v):
+    """แปลงค่าคอลัมน์ I เป็น datetime (ได้ทั้งค่าวันที่จาก Excel และข้อความ) ถ้าอ่านไม่ได้คืน None"""
+    if isinstance(v, datetime):
+        return v
+    t = norm(v)
+    for f in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S",
+              "%Y/%m/%d %H:%M", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M"):
+        try:
+            return datetime.strptime(t, f)
+        except ValueError:
+            pass
+    return None
+
+
+def parse_spec(text, is_end=False):
+    """แปลงข้อความที่ผู้ใช้พิมพ์เป็น ("dt", datetime) หรือ ("t", time) หรือ None (ว่าง)
+    รับ: 2026-12-01 18:00[:30] | 2026-12-01 | 18:00[:30]"""
+    text = text.strip()
+    if not text:
+        return None
+    for f, has_sec in (("%Y-%m-%d %H:%M:%S", True), ("%Y-%m-%d %H:%M", False),
+                       ("%Y/%m/%d %H:%M:%S", True), ("%Y/%m/%d %H:%M", False)):
+        try:
+            d = datetime.strptime(text, f)
+            return ("dt", d + timedelta(seconds=59) if is_end and not has_sec else d)
+        except ValueError:
+            pass
+    for f in ("%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            d = datetime.strptime(text, f)
+            return ("dt", d + timedelta(days=1, seconds=-1) if is_end else d)
+        except ValueError:
+            pass
+    for f, has_sec in (("%H:%M:%S", True), ("%H:%M", False)):
+        try:
+            t = datetime.strptime(text, f).time()
+            if is_end and not has_sec:
+                t = t.replace(second=59)
+            return ("t", t)
+        except ValueError:
+            pass
+    raise ValueError(text)
+
+
+def in_time_range(dt, f, t):
+    """dt อยู่ในช่วง f..t หรือไม่ (f, t เป็นผลจาก parse_spec; ว่าง = ไม่จำกัดด้านนั้น)"""
+    if f is None and t is None:
+        return True
+    if dt is None:
+        return False
+    if (f and f[0] == "t") or (t and t[0] == "t"):  # โหมดเวลาในแต่ละวัน
+        x = dt.time()
+        if f and t:
+            return f[1] <= x <= t[1] if f[1] <= t[1] else (x >= f[1] or x <= t[1])
+        return x >= f[1] if f else x <= t[1]
+    return (f is None or dt >= f[1]) and (t is None or dt <= t[1])
+
+
 def read_sheets(path):
     if path.lower().endswith(".csv"):
         with open(path, newline="", encoding="utf-8-sig") as f:
@@ -63,12 +124,15 @@ def extract(rows, kind):
         return []
     default_col = 0 if kind == "waybill" else 4  # A หรือ E
     col, name_col, has_header = default_col, None, False
+    time_col = 8  # คอลัมน์ I
     for i, h in enumerate(rows[0]):
         t = norm(h).lower()
         if kind == "waybill" and "waybill" in t and not has_header:
             col, has_header = i, True
         if kind == "drop" and t == "drop":
             col, has_header = i, True
+        if t.startswith("เวลาที่พัสดุถึง"):
+            time_col = i
         if "drop_name" in t:
             name_col = i
     if kind == "drop" and name_col is None:
@@ -82,7 +146,8 @@ def extract(rows, kind):
             continue
         name = norm(r[name_col]) if name_col is not None and name_col < len(r) else ""
         b = norm(r[1]) if len(r) > 1 else ""  # คอลัมน์ B
-        items.append((code, name, b))
+        tm = parse_dt(r[time_col]) if time_col < len(r) else None  # คอลัมน์ I
+        items.append((code, name, b, tm))
     return items
 
 
@@ -121,6 +186,8 @@ class App:
         self.mode = "waybill" if data["waybill"] else "drop"
         self.items, self.i = [], 0
         self.excluded = set()  # ค่าคอลัมน์ B ที่ติ๊กออก (ไม่แสดง)
+        self.tf_var, self.tt_var = tk.StringVar(), tk.StringVar()  # ช่องช่วงเวลา (คอลัมน์ I)
+        self.t_from = self.t_to = None
         self.pop, self.fvars = None, {}
         self.playing, self.job = False, None
         self.matches, self.mpos, self.last_q = [], -1, None
@@ -172,7 +239,7 @@ class App:
         tk.Button(top, text="🔍", command=self.do_search, takefocus=0, relief="flat",
                   bg="#222", fg="white", font=("Tahoma", 11),
                   padx=8).pack(side="left", padx=(6, 0))
-        self.fbtn = tk.Button(top, text="กรอง B ▾", command=self.open_filter,
+        self.fbtn = tk.Button(top, text="ตัวกรอง ▾", command=self.open_filter,
                               takefocus=0, relief="flat", font=("Tahoma", 11, "bold"),
                               bg="#222", fg="white", padx=10, pady=3)
         self.fbtn.pack(side="left", padx=(12, 0))
@@ -323,24 +390,29 @@ class App:
         """สร้างรายการที่แสดงจากข้อมูลดิบ: กรองคอลัมน์ B ก่อน แล้วค่อยตัดรหัส Drop ซ้ำ"""
         self.stop()
         items, seen = [], set()
-        for code, name, b in self.data[self.mode]:
+        for code, name, b, tm in self.data[self.mode]:
             if b in self.excluded:
+                continue
+            if not in_time_range(tm, self.t_from, self.t_to):
                 continue
             if self.mode == "drop":
                 if code in seen:
                     continue
                 seen.add(code)
-            items.append((code, name, b))
+            items.append((code, name, b, tm))
         self.items, self.i = items, 0
         self.matches, self.mpos, self.last_q = [], -1, None
-        vals = {b for _, _, b in self.data[self.mode]}
+        vals = {d[2] for d in self.data[self.mode]}
         hidden = len(vals & self.excluded)
-        if hidden:
-            self.fbtn.config(text=f"กรอง B: {len(vals) - hidden}/{len(vals)} ▾",
+        timed = self.t_from is not None or self.t_to is not None
+        if hidden or timed:
+            parts = ([f"B {len(vals) - hidden}/{len(vals)}"] if hidden else []) + \
+                    (["เวลา"] if timed else [])
+            self.fbtn.config(text="ตัวกรอง: " + " + ".join(parts) + " ▾",
                              bg="#f59e0b", fg="black")
             self.status.config(text=f"กรองอยู่ เหลือ {len(items)} รายการ", fg="#fbbf24")
         else:
-            self.fbtn.config(text="กรอง B ▾", bg="#222", fg="white")
+            self.fbtn.config(text="ตัวกรอง ▾", bg="#222", fg="white")
             self.status.config(text="")
         self.show()
 
@@ -348,13 +420,47 @@ class App:
         if self.pop and self.pop.winfo_exists():
             self.pop.lift()
             return
-        counts = Counter(b for _, _, b in self.data[self.mode])
+        counts = Counter(d[2] for d in self.data[self.mode])
         pop = self.pop = tk.Toplevel(self.root)
-        pop.title("กรองคอลัมน์ B (first_dispatch_code)")
+        pop.title("ตัวกรอง")
         pop.configure(bg="white")
-        pop.geometry("300x460")
+        pop.geometry("340x600")
         pop.transient(self.root)
 
+        # ---- ช่วงเวลา (คอลัมน์ I) ----
+        tb = tk.LabelFrame(pop, text=" ช่วงเวลา (คอลัมน์ I) ", bg="white",
+                           font=("Tahoma", 10, "bold"))
+        tb.pack(fill="x", padx=10, pady=(10, 4))
+        times = [d[3] for d in self.data[self.mode] if d[3]]
+        if times:
+            tk.Label(tb, bg="white", fg="#777", font=("Tahoma", 9), justify="left",
+                     text=f"ข้อมูลมีช่วง {min(times):%Y-%m-%d %H:%M} ถึง {max(times):%Y-%m-%d %H:%M}"
+                     ).grid(row=0, column=0, columnspan=2, sticky="w", padx=6, pady=(2, 4))
+        tk.Label(tb, text="ตั้งแต่", bg="white", font=("Tahoma", 10)).grid(
+            row=1, column=0, sticky="e", padx=(6, 4), pady=2)
+        e1 = tk.Entry(tb, textvariable=self.tf_var, width=22, font=("Tahoma", 11))
+        e1.grid(row=1, column=1, sticky="w", pady=2)
+        tk.Label(tb, text="ถึง", bg="white", font=("Tahoma", 10)).grid(
+            row=2, column=0, sticky="e", padx=(6, 4), pady=2)
+        e2 = tk.Entry(tb, textvariable=self.tt_var, width=22, font=("Tahoma", 11))
+        e2.grid(row=2, column=1, sticky="w", pady=2)
+        e1.bind("<Return>", lambda e: self.apply_time())
+        e2.bind("<Return>", lambda e: self.apply_time())
+        tk.Label(tb, bg="white", fg="#777", font=("Tahoma", 9), justify="left",
+                 text="ตัวอย่าง: 2026-12-01 18:00   หรือ   2026-12-01\n"
+                      "หรือใส่แค่เวลา 18:00 (ทุกวัน)  เว้นช่องว่าง = ไม่จำกัด"
+                 ).grid(row=3, column=0, columnspan=2, sticky="w", padx=6)
+        tbb = tk.Frame(tb, bg="white")
+        tbb.grid(row=4, column=0, columnspan=2, sticky="w", padx=6, pady=6)
+        tk.Button(tbb, text="ใช้ช่วงเวลา", command=self.apply_time, relief="groove",
+                  font=("Tahoma", 10, "bold"), bg="#3b82f6", fg="white").pack(side="left")
+        tk.Button(tbb, text="ล้างเวลา", command=self.clear_time, relief="groove",
+                  font=("Tahoma", 10)).pack(side="left", padx=6)
+        self.terr = tk.Label(tb, bg="white", fg="#dc2626", font=("Tahoma", 9))
+        self.terr.grid(row=5, column=0, columnspan=2, sticky="w", padx=6)
+
+        tk.Label(pop, text="ค่าคอลัมน์ B (first_dispatch_code)", bg="white",
+                 font=("Tahoma", 10, "bold")).pack(anchor="w", padx=12, pady=(6, 0))
         bar = tk.Frame(pop, bg="white")
         bar.pack(fill="x", padx=10, pady=8)
         tk.Button(bar, text="เลือกทั้งหมด", command=lambda: self.set_all(True),
@@ -384,6 +490,27 @@ class App:
         tk.Label(pop, text="ติ๊กออก = ซ่อน, ติ๊กถูก = แสดง (ตัวเลขคือจำนวนแถว)",
                  bg="white", fg="#777", font=("Tahoma", 9)).pack(pady=6)
 
+    def apply_time(self):
+        try:
+            f = parse_spec(self.tf_var.get(), False)
+            t = parse_spec(self.tt_var.get(), True)
+        except ValueError as e:
+            self.terr.config(text=f"รูปแบบไม่ถูกต้อง: {e}")
+            return
+        if f and t and (f[0] != t[0]):
+            self.terr.config(text="ทั้งสองช่องต้องเป็นรูปแบบเดียวกัน (วันที่+เวลา หรือเวลาอย่างเดียว)")
+            return
+        self.terr.config(text="")
+        self.t_from, self.t_to = f, t
+        self.apply_filter()
+
+    def clear_time(self):
+        self.tf_var.set("")
+        self.tt_var.set("")
+        self.terr.config(text="")
+        self.t_from = self.t_to = None
+        self.apply_filter()
+
     def close_filter(self):
         if self.pop and self.pop.winfo_exists():
             self.pop.destroy()
@@ -409,7 +536,7 @@ class App:
             self.status.config(text="")
             return
         if q != self.last_q:
-            self.matches = [k for k, (c, n, _b) in enumerate(self.items)
+            self.matches = [k for k, (c, n, _b, _t) in enumerate(self.items)
                             if q in c.lower() or q in n.lower()]
             self.mpos, self.last_q = -1, q
         if not self.matches:
@@ -486,7 +613,7 @@ class App:
             self.cur_code = None
             self.img_label.config(image="", text="")
             return
-        code, name, _b = self.items[self.i]
+        code, name, _b, _t = self.items[self.i]
         self.var.set(str(self.i + 1))
         self.total.config(text=f"จาก {len(self.items)}")
         self.title.config(text=code)
